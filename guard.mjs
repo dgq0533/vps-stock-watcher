@@ -51,7 +51,7 @@ function loadConfig() {
     openBrowserOnHit: fileCfg.openBrowserOnHit !== false,
     toastOnHit: fileCfg.toastOnHit !== false,
     dedupeHours: Number(fileCfg.dedupeHours || 6),
-    ciMsgWindowMinutes: Number(process.env.CI_MSG_WINDOW_MINUTES || fileCfg.ciMsgWindowMinutes || 18),
+    ciMsgWindowMinutes: Number(process.env.CI_MSG_WINDOW_MINUTES || fileCfg.ciMsgWindowMinutes || 38),
   };
 }
 
@@ -144,13 +144,20 @@ function parseTelegram(html, limit = 8) {
 }
 
 function extractAnnualUsd(text) {
-  const ann = text.match(/\$\s*(\d+(?:\.\d+)?)\s*(?:USD)?\s*\/\s*(?:Annually|Year|Yr|年)/i);
-  if (ann) return parseFloat(ann[1]);
-  const mon = text.match(/\$\s*(\d+(?:\.\d+)?)\s*(?:USD)?\s*\/\s*(?:Monthly|Month|Mo|月)/i);
-  if (mon) return parseFloat(mon[1]) * 12;
-  const qtr = text.match(/\$\s*(\d+(?:\.\d+)?)\s*(?:USD)?\s*\/\s*(?:Quarterly|Quarter|季度)/i);
-  if (qtr) return parseFloat(qtr[1]) * 4;
-  return null;
+  const prices = [];
+  for (const m of text.matchAll(/\$\s*(\d+(?:\.\d+)?)\s*(?:USD)?\s*\/\s*(?:Annually|Year|Yr|年)/gi)) {
+    const v = parseFloat(m[1]);
+    if (Number.isFinite(v)) prices.push(v);
+  }
+  for (const m of text.matchAll(/\$\s*(\d+(?:\.\d+)?)\s*(?:USD)?\s*\/\s*(?:Monthly|Month|Mo|月)/gi)) {
+    const v = parseFloat(m[1]) * 12;
+    if (Number.isFinite(v)) prices.push(v);
+  }
+  for (const m of text.matchAll(/\$\s*(\d+(?:\.\d+)?)\s*(?:USD)?\s*\/\s*(?:Quarterly|Quarter|季度)/gi)) {
+    const v = parseFloat(m[1]) * 4;
+    if (Number.isFinite(v)) prices.push(v);
+  }
+  return prices.length > 0 ? Math.min(...prices) : null;
 }
 
 async function checkBwhCart(target) {
@@ -224,10 +231,20 @@ function checkDmitNews(items, state, cfg) {
   for (const it of items) {
     if (!isFreshMessage("dmitnews", it, state, cfg)) continue;
     const t = it.text;
-    // 排除否定、售罄、误报、纯故障/换IP通知
-    if (/卖完了|售罄|误报|暂时关闭|没有了|故障|降级|异常|Cogent|Official X/i.test(t)) continue;
-    const hasPro = /\bPRO\b|LAX\.?Pro|CN2\s*GIA|MALIBU|LAX\.?AS3\.?Pro/i.test(t);
-    const hasRestock = /补货|开放|重开|购买|现货|促销|活动|特价|上线|放货/i.test(t);
+    const hasPro = /\bPRO\b|LAX\.?Pro|\bsPro\b|CN2\s*GIA|MALIBU|LAX\.?(?:AS3|AN4)\.?Pro/i.test(t);
+    const hasRestock =
+      /补货|开放|重开|购买|现货|促销|活动|特价|上线|放货|\brestock(?:ed)?\b|\bavailable\b|\bin\s*stock\b|\bpromo(?:tion)?\b|\bspecial(?:s)?\b|\bsale\b|\blaunch(?:ed)?\b|\bnew\s*year\b|\border\s*now\b/i.test(
+        t
+      );
+    // 排除否定、终态售罄、误报、纯故障/维护/换IP通知；背景提及 sold out 且含明确补货/闪购词时不误杀
+    if (
+      /卖完了|已售罄|误报|暂时关闭|没有了|故障|降级|异常|Cogent|Official X|\bmaintenance\b|\b(?:is|are|now|all)\s+(?:sold\s*out|out\s*of\s*stock)\b/i.test(
+        t
+      )
+    ) {
+      continue;
+    }
+    if (/售罄|\bsold\s*out\b|\bout\s*of\s*stock\b/i.test(t) && !hasRestock) continue;
     if (!hasPro || !hasRestock) continue;
     const annualUsd = extractAnnualUsd(t);
     if (annualUsd !== null && annualUsd > cfg.maxAnnualUsd) continue;
@@ -305,7 +322,12 @@ function checkBwgNews(items, state, cfg) {
   for (const it of items) {
     if (!isFreshMessage("banwagongnews", it, state, cfg)) continue;
     const t = it.text;
-    if (/移除|下架|缺货|售罄/i.test(t)) continue;
+    // 排除纯 SAKURABOX 移动线（除非同帖含主攻 CN2 GIA 机型）
+    if (/SAKURABOX|pid=154\b/i.test(t) && !/MEGABOX|BIGGERBOX|POWERBOX/i.test(t)) continue;
+    // 明确终态售罄/缺货/下架直接跳过；普通背景词仅在不含正向补货词时跳过
+    if (/已售罄|已经售罄|已缺货|已经缺货|已无货|售罄了|卖完了|已下架|已经下架|已移除/i.test(t)) continue;
+    const hasPositiveRestock = /补货|重新有货|恢复有货|现货|上新|放货/i.test(t);
+    if (/移除|下架|缺货|售罄/i.test(t) && !hasPositiveRestock) continue;
     if (!/补货|有货|限量|上新|MEGABOX|BIGGERBOX|POWERBOX|THE PLAN|CN2/i.test(t)) continue;
     const annualUsd = extractAnnualUsd(t);
     if (annualUsd !== null && annualUsd > cfg.maxAnnualUsd) continue;
@@ -538,7 +560,28 @@ async function main() {
   logLine(`HIT(${freshHits.length}): ${freshHits.map((x) => x.title).join("; ")} | ${pushRes.join(" | ")}`);
 }
 
-main().catch((err) => {
-  logLine(`FATAL: ${err.stack || err.message}`);
-  process.exitCode = 1;
-});
+export {
+  loadConfig,
+  parseTelegram,
+  extractAnnualUsd,
+  checkBwhStatusPage,
+  isFreshMessage,
+  checkDmitNews,
+  checkHostmonitDmit,
+  checkHostmonitBwg,
+  checkBwgNews,
+};
+
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const self = fileURLToPath(import.meta.url);
+  return process.platform === "win32" ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+})();
+
+if (isDirectRun) {
+  main().catch((err) => {
+    logLine(`FATAL: ${err.stack || err.message}`);
+    process.exitCode = 1;
+  });
+}
