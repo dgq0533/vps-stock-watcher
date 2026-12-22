@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnSync, spawn } from "node:child_process";
+import { spawnSync } from "node:child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(__dirname, ".vps-guard.env.json");
@@ -21,12 +21,11 @@ const IS_TEST_NOTIFY = ARGS.has("--test-notify");
 const IS_DRY_RUN = ARGS.has("--dry-run");
 const IS_VERBOSE = ARGS.has("--verbose") || IS_CI || IS_TEST_NOTIFY || IS_DRY_RUN;
 
-// 搬瓦工重点监控 pid（均符合或接近 ¥600-¥800/年 预算目标）
+// 搬瓦工重点监控 pid（仅保留真 CN2 GIA 电信优化限量版；已剔除日本移动 CMI 回程的 SAKURABOX pid=154）
 const BWH_TARGETS = [
   { pid: 157, name: "搬瓦工 MEGABOX-PRO", price: "$49/年", route: "洛杉矶 DC1 电信 CN2 GIA + CMIN2" },
   { pid: 156, name: "搬瓦工 BIGGERBOX-PRO", price: "$39/年", route: "洛杉矶 DC1 电信 CN2 GIA + CMIN2" },
-  { pid: 153, name: "搬瓦工 POWERBOX 限量版", price: "$45/年", route: "洛杉矶 DC1 电信 CN2 GIA" },
-  { pid: 154, name: "搬瓦工 SAKURABOX 限量版", price: "$79/年", route: "日本优化线路" },
+  { pid: 153, name: "搬瓦工 POWERBOX 限量版", price: "$45/年", route: "洛杉矶三网回程 CN2 GIA" },
   { pid: 155, name: "搬瓦工限量版(pid=155)", price: "限量特价", route: "CN2 GIA 优化线路" },
   { pid: 158, name: "搬瓦工限量版(pid=158)", price: "限量特价", route: "CN2 GIA 优化线路" },
   { pid: 179, name: "搬瓦工限量版(pid=179)", price: "限量特价", route: "CN2 GIA 优化线路" },
@@ -189,8 +188,8 @@ function checkBwhStatusPage(html, maxAnnualUsd) {
     const clean = row.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     if (!/有货/.test(clean) || /下架|缺货/.test(clean)) continue;
     const pid = (row.match(/pid=(\d+)/i) || [])[1] || "";
-    // 排除已知普通 KVM 套餐（pid 44/45 等）及非 CN2GIA/非限量款
-    if (pid === "44" || pid === "45") continue;
+    // 排除已知普通 KVM 套餐（pid 44/45）及日本移动回程 SAKURABOX（pid 154，电信晚高峰不如 CN2 GIA）
+    if (pid === "44" || pid === "45" || pid === "154" || /SAKURABOX/i.test(clean)) continue;
     if (!/限量|BOX|PLAN|CN2|GIA/i.test(clean)) continue;
     const annualUsd = extractAnnualUsd(clean);
     if (annualUsd === null || annualUsd > maxAnnualUsd) continue;
@@ -374,44 +373,54 @@ function escapeXml(s) {
     .replace(/'/g, "&apos;");
 }
 
+function psQuote(s) {
+  return "'" + String(s).replace(/'/g, "''") + "'";
+}
+
 function triggerWindowsAlert(hits, cfg) {
   if (process.platform !== "win32" || IS_CI || IS_DRY_RUN) return;
-  if (cfg.toastOnHit) {
-    const first = hits[0];
-    const title = escapeXml(`【CN2 GIA 有货提醒】${first.vendor}`);
-    const line1 = escapeXml(`${first.title} | ${first.price}`);
-    const line2 = escapeXml(`${first.route} — 已自动打开下单页`);
-    const psScript = `
-      [console]::beep(1000, 250); Start-Sleep -Milliseconds 120;
-      [console]::beep(1300, 250); Start-Sleep -Milliseconds 120;
-      [console]::beep(1600, 350);
-      try {
-        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-        $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-        $xml.LoadXml('<toast duration="long"><visual><binding template="ToastGeneric"><text>${title}</text><text>${line1}</text><text>${line2}</text></binding></visual><audio src="ms-winsoundevent:Notification.Looping.Alarm" loop="false"/></toast>')
-        $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)
-      } catch {
-        Add-Type -AssemblyName PresentationFramework
-        [System.Windows.MessageBox]::Show("${line1}\`n${line2}\`n${escapeXml(first.url)}", "CN2 GIA 有货提醒", 'OK', 'Information') | Out-Null
-      }
-    `;
-    spawnSync("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", psScript], {
-      windowsHide: true,
-      timeout: 8000,
-    });
-  }
+  const first = hits[0];
+  const lines = [];
+
   if (cfg.openBrowserOnHit) {
     const urls = [...new Set(hits.map((h) => h.url).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 2);
     for (const url of urls) {
-      const child = spawn("cmd.exe", ["/c", "start", "", url], {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.unref();
+      lines.push(`Start-Process -FilePath ${psQuote(url)}`);
     }
+  }
+
+  if (cfg.toastOnHit && first) {
+    const title = escapeXml(`【CN2 GIA 有货提醒】${first.vendor}`);
+    const line1 = escapeXml(`${first.title} | ${first.price}`);
+    const line2 = escapeXml(`${first.route} — 已自动打开下单页`);
+    const toastXml = `<toast duration="long"><visual><binding template="ToastGeneric"><text>${title}</text><text>${line1}</text><text>${line2}</text></binding></visual><audio src="ms-winsoundevent:Notification.Looping.Alarm" loop="false"/></toast>`;
+    lines.push(
+      `[console]::beep(1000, 250); Start-Sleep -Milliseconds 120;`,
+      `[console]::beep(1300, 250); Start-Sleep -Milliseconds 120;`,
+      `[console]::beep(1600, 350);`,
+      `try {`,
+      `  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null`,
+      `  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null`,
+      `  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument`,
+      `  $xml.LoadXml(${psQuote(toastXml)})`,
+      `  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)`,
+      `  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)`,
+      `} catch {`,
+      `  Add-Type -AssemblyName PresentationFramework`,
+      `  [System.Windows.MessageBox]::Show(${psQuote(`${first.title} | ${first.price}\n${first.route}\n${first.url}`)}, 'CN2 GIA 有货提醒', 'OK', 'Information') | Out-Null`,
+      `}`
+    );
+  }
+
+  if (lines.length === 0) return;
+  const encoded = Buffer.from(lines.join("\n"), "utf16le").toString("base64");
+  const r = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+    { windowsHide: true, timeout: 10000, encoding: "utf8" }
+  );
+  if (r.status !== 0 && r.stderr) {
+    logLine(`WARN: Windows alert stderr: ${r.stderr.trim().slice(0, 200)}`);
   }
 }
 
@@ -424,7 +433,7 @@ async function main() {
       title: "CN2 GIA 高频守卫测试通知",
       price: "$49/年 (示例)",
       route: "洛杉矶 CN2 GIA (测试消息，非真实放货)",
-      url: "https://status.bwgyhw.cn/",
+      url: "https://status.bwgyhw.cn/?test=1&ok=1",
       detail: `测试时间 ${nowCn()}。收到此消息说明手机微信推送与桌面提醒均已打通！`,
     };
     const md = [
