@@ -1,0 +1,4 @@
+.vps-guard.env.json
+.vps-guard-state.json
+.vps-guard.log
+node_modules/

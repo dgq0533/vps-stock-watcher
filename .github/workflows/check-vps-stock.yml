@@ -1,0 +1,39 @@
+name: CN2 GIA VPS 24h Stock Guard
+
+on:
+  schedule:
+    # 每 5 分钟巡检一次（GitHub Actions 免费公开仓库无分钟数上限）
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_notify:
+        description: '发送一条测试微信推送以验证通道 (true/false)'
+        required: false
+        default: 'false'
+
+jobs:
+  check-stock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run VPS Stock Guard
+        env:
+          CI: 'true'
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          MAX_ANNUAL_USD: '115'
+          CI_MSG_WINDOW_MINUTES: '18'
+        run: |
+          if [ "${{ github.event.inputs.test_notify }}" = "true" ]; then
+            node guard.mjs --ci --test-notify
+          else
+            node guard.mjs --ci
+          fi
