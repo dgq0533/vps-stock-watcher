@@ -226,19 +226,32 @@ function isFreshMessage(channel, item, state, cfg) {
   return true;
 }
 
-function checkDmitNews(items, state, cfg) {
+function checkDmitNews(items, state, cfg, options = {}) {
+  const {
+    channelKey = "dmitnews",
+    vendorLabel = "DMIT 官方频道",
+    requireActionSignal = false,
+  } = options;
   const hits = [];
   for (const it of items) {
-    if (!isFreshMessage("dmitnews", it, state, cfg)) continue;
+    if (!isFreshMessage(channelKey, it, state, cfg)) continue;
     const t = it.text;
-    const hasPro = /\bPRO\b|LAX\.?Pro|\bsPro\b|CN2\s*GIA|MALIBU|LAX\.?(?:AS3|AN4)\.?Pro/i.test(t);
+    const links = Array.isArray(it.links) ? it.links : [];
+    const hasPro = /\bPRO\b(?!-rata)|LAX\.?Pro|\bsPro\b|CN2\s*GIA|MALIBU|LAX\.?(?:AS3|AN4|AN5)\.?Pro/i.test(t);
     const hasRestock =
       /补货|开放|重开|购买|现货|促销|活动|特价|上线|放货|\brestock(?:ed)?\b|\bavailable\b|\bin\s*stock\b|\bpromo(?:tion)?\b|\bspecial(?:s)?\b|\bsale\b|\blaunch(?:ed)?\b|\bnew\s*year\b|\border\s*now\b/i.test(
         t
       );
-    // 排除否定、终态售罄、误报、纯故障/维护/换IP通知；背景提及 sold out 且含明确补货/闪购词时不误杀
+    // 排除否定、终态售罄、误报、纯故障/维护/换IP通知、英文状态单等级头标与条件句/带宽描述；背景提及 sold out 且含明确补货/闪购词时不误杀
     if (
       /卖完了|已售罄|误报|暂时关闭|没有了|故障|降级|异常|Cogent|Official X|\bmaintenance\b|\b(?:is|are|now|all)\s+(?:sold\s*out|out\s*of\s*stock)\b/i.test(
+        t
+      ) ||
+      /(?:Major|Minor|Critical|Informational|For\s+information|Advisory|Service\s+impact)\s*·/i.test(t) ||
+      /\b(?:degradation|degraded|outages?|packet\s+loss|anomalies|emergency\s+cutover|cable\s+fault|network\s+disruption|C2\s+Abuse|Self-Managed\s+IP|security\s+updates)\b/i.test(
+        t
+      ) ||
+      /\bonce\s+(?:it\s+is\s+|they\s+are\s+)?restocked\b|\bavailable\s+bandwidth\b|\b(?:updates|information)\s+as\s+(?:they|more\s+information)\s+become(?:s)?\s+available\b|\bETR\s+is\s+not\s+yet\s+available\b/i.test(
         t
       )
     ) {
@@ -248,12 +261,23 @@ function checkDmitNews(items, state, cfg) {
     if (!hasPro || !hasRestock) continue;
     const annualUsd = extractAnnualUsd(t);
     if (annualUsd !== null && annualUsd > cfg.maxAnnualUsd) continue;
+    const officialDomainRe = /(?:^|\/\/)(?:[\w-]+\.)?(?:dmithost\.net|dmit\.io)(?:\/|$)/i;
+    if (requireActionSignal) {
+      const hasOfficialDomain =
+        links.some((u) => officialDomainRe.test(u)) ||
+        /(?:^|[\s(/"'])(?:https?:\/\/)?(?:[\w-]+\.)?(?:dmithost\.net|dmit\.io)(?:\/|[\s)"']|$)/i.test(t);
+      const hasExplicitPrice =
+        annualUsd !== null || /\$\s*\d+(?:\.\d+)?|\b\d+(?:\.\d+)?\s*USD\b/i.test(t);
+      const hasPromoSignal =
+        /\b(?:coupon|promo\s*code|discount\s*code)\b|\b\d+%\s*(?:off|recurring|discount)\b/i.test(t);
+      if (!(hasOfficialDomain || hasExplicitPrice || hasPromoSignal)) continue;
+    }
     const url =
-      it.links.find((u) => /dmithost\.net\/laxan3pro|dmit\.io/i.test(u)) ||
+      links.find((u) => officialDomainRe.test(u)) ||
       "https://act.dmithost.net/laxan3pro";
     hits.push({
-      key: `dmitnews-${it.time}`,
-      vendor: "DMIT 官方频道",
+      key: `${channelKey}-${it.time}`,
+      vendor: vendorLabel,
       title: "DMIT LAX.Pro 补货/重开动态",
       price: annualUsd ? `约 $${annualUsd.toFixed(1)}/年` : "请立即核对页面价格",
       route: "LAX Pro (三网 CN2 GIA)",
@@ -473,16 +497,18 @@ async function main() {
 
   const state = loadState();
 
-  const [bwhHitsRaw, bwhStatusRes, dmitNewsRes, hmDmitRes, hmBwgRes, bwgNewsRes] = await Promise.all([
+  const [bwhHitsRaw, bwhStatusRes, dmitNewsRes, dmitIncRes, hmDmitRes, hmBwgRes, bwgNewsRes] = await Promise.all([
     Promise.all(BWH_TARGETS.map(checkBwhCart)),
     fetchText("https://status.bwgyhw.cn/", 10000),
     fetchText("https://t.me/s/dmitnews", 10000),
+    fetchText("https://t.me/s/DMIT_INC", 10000),
     fetchText("https://t.me/s/hostmonit?q=DMIT", 10000),
     fetchText("https://t.me/s/hostmonit?q=BandwagonHost", 10000),
     fetchText("https://t.me/s/banwagongnews", 10000),
   ]);
 
   const dmitItems = parseTelegram(dmitNewsRes.text, 8);
+  const dmitIncItems = parseTelegram(dmitIncRes.text, 8);
   const hmDmitItems = parseTelegram(hmDmitRes.text, 8);
   const hmBwgItems = parseTelegram(hmBwgRes.text, 5);
   const bwgNewsItems = parseTelegram(bwgNewsRes.text, 5);
@@ -497,6 +523,11 @@ async function main() {
   if (state.initialized || IS_CI) {
     tgHits.push(
       ...checkDmitNews(dmitItems, state, cfg),
+      ...checkDmitNews(dmitIncItems, state, cfg, {
+        channelKey: "dmit_inc",
+        vendorLabel: "DMIT 官方主频道 (@DMIT_INC)",
+        requireActionSignal: true,
+      }),
       ...checkHostmonitDmit(hmDmitItems, state, cfg),
       ...checkHostmonitBwg(hmBwgItems, state, cfg),
       ...checkBwgNews(bwgNewsItems, state, cfg)
@@ -506,6 +537,7 @@ async function main() {
   }
 
   updateMaxTs("dmitnews", dmitItems);
+  updateMaxTs("dmit_inc", dmitIncItems);
   updateMaxTs("hostmonit_dmit", hmDmitItems);
   updateMaxTs("hostmonit_bwg", hmBwgItems);
   updateMaxTs("banwagongnews", bwgNewsItems);
@@ -526,7 +558,7 @@ async function main() {
 
   if (freshHits.length === 0) {
     logLine(
-      `OK: 无符合预算(≤$${cfg.maxAnnualUsd}/年)现货 | 搬瓦工直扫=${BWH_TARGETS.length}项 | dmitnews=${dmitItems.length} | hmDmit=${hmDmitItems.length}`
+      `OK: 无符合预算(≤$${cfg.maxAnnualUsd}/年)现货 | 搬瓦工直扫=${BWH_TARGETS.length}项 | dmitnews=${dmitItems.length} | dmitInc=${dmitIncItems.length} | hmDmit=${hmDmitItems.length}`
     );
     saveState(state);
     return;
