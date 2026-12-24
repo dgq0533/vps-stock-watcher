@@ -4,6 +4,8 @@
 // 以及：GitHub Actions 24 小时云端兜底（CI 模式 + 微信 PushPlus / Server酱推送）
 
 import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
@@ -51,7 +53,7 @@ function loadConfig() {
     openBrowserOnHit: fileCfg.openBrowserOnHit !== false,
     toastOnHit: fileCfg.toastOnHit !== false,
     dedupeHours: Number(fileCfg.dedupeHours || 6),
-    ciMsgWindowMinutes: Number(process.env.CI_MSG_WINDOW_MINUTES || fileCfg.ciMsgWindowMinutes || 38),
+    ciMsgWindowMinutes: Number(process.env.CI_MSG_WINDOW_MINUTES || fileCfg.ciMsgWindowMinutes || 480),
   };
 }
 
@@ -117,6 +119,35 @@ async function fetchText(url, timeoutMs = 10000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchTelegramChannel(url, limit = 8, options = {}) {
+  const {
+    timeoutMs = 10000,
+    maxRetries = 1,
+    retryDelayMs = 1500,
+    fetcher = fetchText,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = options;
+
+  let res = await fetcher(url, timeoutMs);
+  let items = res.ok ? parseTelegram(res.text || "", limit) : [];
+  let attempts = 1;
+
+  while ((!res.ok || items.length === 0) && attempts <= maxRetries) {
+    if (retryDelayMs > 0) await sleep(retryDelayMs);
+    attempts += 1;
+    res = await fetcher(url, timeoutMs);
+    items = res.ok ? parseTelegram(res.text || "", limit) : [];
+  }
+
+  return {
+    res,
+    items,
+    attempts,
+    retried: attempts > 1,
+    failed: !res.ok || items.length === 0,
+  };
 }
 
 function parseTelegram(html, limit = 8) {
@@ -485,6 +516,7 @@ async function main() {
     const md = [
       `### 【测试】CN2 GIA 高频守卫推送联调`,
       `- **状态**：系统通道正常（本条为测试，非真实补货）`,
+      `- **来源主机**：${IS_CI ? "GitHub Actions 云端守卫" : os.hostname()}`,
       `- **时间**：${nowCn()}`,
       `- **示例链接**：[查看实时库存页](${sampleHit.url})`,
     ].join("\n");
@@ -497,21 +529,31 @@ async function main() {
 
   const state = loadState();
 
-  const [bwhHitsRaw, bwhStatusRes, dmitNewsRes, dmitIncRes, hmDmitRes, hmBwgRes, bwgNewsRes] = await Promise.all([
+  const [bwhHitsRaw, bwhStatusRes, dmitNewsFetch, dmitIncFetch, hmDmitFetch, hmBwgFetch, bwgNewsFetch] = await Promise.all([
     Promise.all(BWH_TARGETS.map(checkBwhCart)),
     fetchText("https://status.bwgyhw.cn/", 10000),
-    fetchText("https://t.me/s/dmitnews", 10000),
-    fetchText("https://t.me/s/DMIT_INC", 10000),
-    fetchText("https://t.me/s/hostmonit?q=DMIT", 10000),
-    fetchText("https://t.me/s/hostmonit?q=BandwagonHost", 10000),
-    fetchText("https://t.me/s/banwagongnews", 10000),
+    fetchTelegramChannel("https://t.me/s/dmitnews", 8),
+    fetchTelegramChannel("https://t.me/s/DMIT_INC", 8),
+    fetchTelegramChannel("https://t.me/s/hostmonit?q=DMIT", 8),
+    fetchTelegramChannel("https://t.me/s/hostmonit?q=BandwagonHost", 5),
+    fetchTelegramChannel("https://t.me/s/banwagongnews", 5),
   ]);
 
-  const dmitItems = parseTelegram(dmitNewsRes.text, 8);
-  const dmitIncItems = parseTelegram(dmitIncRes.text, 8);
-  const hmDmitItems = parseTelegram(hmDmitRes.text, 8);
-  const hmBwgItems = parseTelegram(hmBwgRes.text, 5);
-  const bwgNewsItems = parseTelegram(bwgNewsRes.text, 5);
+  const dmitItems = dmitNewsFetch.items;
+  const dmitIncItems = dmitIncFetch.items;
+  const hmDmitItems = hmDmitFetch.items;
+  const hmBwgItems = hmBwgFetch.items;
+  const bwgNewsItems = bwgNewsFetch.items;
+
+  const tgChannels = [
+    ["dmitnews", dmitNewsFetch],
+    ["dmitInc", dmitIncFetch],
+    ["hmDmit", hmDmitFetch],
+    ["hmBwg", hmBwgFetch],
+    ["bwgNews", bwgNewsFetch],
+  ];
+  const tgRetriedCount = tgChannels.filter(([, x]) => x.retried).length;
+  const tgFailedNames = tgChannels.filter(([, x]) => x.failed).map(([name]) => name);
 
   const updateMaxTs = (key, items) => {
     const maxTs = items.reduce((acc, x) => Math.max(acc, x.ts || 0), state.seenTgTimes[key] || 0);
@@ -557,8 +599,12 @@ async function main() {
   });
 
   if (freshHits.length === 0) {
+    const diagParts = [];
+    if (tgRetriedCount > 0) diagParts.push(`tgRetry=${tgRetriedCount}`);
+    if (tgFailedNames.length > 0) diagParts.push(`tgEmpty=${tgFailedNames.join(",")}`);
+    const diagSuffix = diagParts.length > 0 ? ` | ${diagParts.join(" | ")}` : "";
     logLine(
-      `OK: 无符合预算(≤$${cfg.maxAnnualUsd}/年)现货 | 搬瓦工直扫=${BWH_TARGETS.length}项 | dmitnews=${dmitItems.length} | dmitInc=${dmitIncItems.length} | hmDmit=${hmDmitItems.length}`
+      `OK: 无符合预算(≤$${cfg.maxAnnualUsd}/年)现货 | 搬瓦工直扫=${BWH_TARGETS.length}项 | dmitnews=${dmitItems.length} | dmitInc=${dmitIncItems.length} | hmDmit=${hmDmitItems.length}${diagSuffix}`
     );
     saveState(state);
     return;
@@ -572,7 +618,7 @@ async function main() {
   const title = `【有货提醒】${freshHits[0].vendor}: ${freshHits[0].title}`;
   const mdLines = [
     `### 【CN2 GIA 有货提醒】(${nowCn()})`,
-    `来源环境：${IS_CI ? "GitHub Actions 云端守卫" : "Windows 本地高频守卫"}`,
+    `来源环境：${IS_CI ? "GitHub Actions 云端守卫" : `Windows 本地高频守卫 (${os.hostname()})`}`,
     "",
   ];
   for (const h of freshHits) {
@@ -594,6 +640,7 @@ async function main() {
 
 export {
   loadConfig,
+  fetchTelegramChannel,
   parseTelegram,
   extractAnnualUsd,
   checkBwhStatusPage,
@@ -611,9 +658,64 @@ const isDirectRun = (() => {
   return process.platform === "win32" ? entry.toLowerCase() === self.toLowerCase() : entry === self;
 })();
 
-if (isDirectRun) {
-  main().catch((err) => {
-    logLine(`FATAL: ${err.stack || err.message}`);
-    process.exitCode = 1;
+function probeLocalPort(port = 7897, timeoutMs = 120) {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => done(true));
+    sock.once("timeout", () => done(false));
+    sock.once("error", () => done(false));
   });
+}
+
+async function ensureLocalProxyForDirectRun() {
+  if (
+    IS_CI ||
+    process.platform !== "win32" ||
+    process.env.VPS_GUARD_PROXY_BOOTSTRAPPED === "1" ||
+    process.env.NODE_USE_ENV_PROXY === "1" ||
+    process.execArgv.includes("--use-env-proxy")
+  ) {
+    return false;
+  }
+  const localDefault = ["http", "://", "127.0.0.1", ":", "7897"].join("");
+  const proxyUrl =
+    process.env.HTTPS_PROXY ||
+    process.env.HTTP_PROXY ||
+    process.env.https_proxy ||
+    process.env.http_proxy ||
+    ((await probeLocalPort(7897, 120)) ? localDefault : "");
+  if (!proxyUrl) return false;
+
+  const child = spawnSync(process.execPath, ["--use-env-proxy", ...process.argv.slice(1)], {
+    stdio: "inherit",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      HTTP_PROXY: proxyUrl,
+      HTTPS_PROXY: proxyUrl,
+      NO_PROXY: process.env.NO_PROXY || "localhost,127.0.0.1,::1,.ts.net",
+      VPS_GUARD_PROXY_BOOTSTRAPPED: "1",
+    },
+  });
+  process.exitCode = child.status ?? 1;
+  return true;
+}
+
+if (isDirectRun) {
+  ensureLocalProxyForDirectRun()
+    .then((reexeced) => {
+      if (!reexeced) return main();
+    })
+    .catch((err) => {
+      logLine(`FATAL: ${err.stack || err.message}`);
+      process.exitCode = 1;
+    });
 }
